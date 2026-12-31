@@ -74,8 +74,9 @@ class MainActivity : Activity() {
         list = ListView(this).apply {
             setBackgroundColor(Color.rgb(20, 29, 44))
             setSelector(android.R.drawable.list_selector_background)
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_1, mutableListOf<String>())
-            this@MainActivity.adapter = adapter
+            val channelAdapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_list_item_1, mutableListOf<String>())
+            adapter = channelAdapter
+            this@MainActivity.adapter = channelAdapter
             onItemClickListener = AdapterView.OnItemClickListener { _, _, position, _ ->
                 play(channels[position])
             }
