@@ -5,6 +5,13 @@ plugins {
 android {
     namespace = "br.com.gotv"
     compileSdk = 35
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
     defaultConfig {
         applicationId = "br.com.gotv"
         minSdk = 23
