@@ -51,8 +51,8 @@ class MainActivity : Activity() {
             setHintTextColor(Color.LTGRAY)
             setTextColor(Color.WHITE)
             textSize = 15f
-            singleLine = true
             inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
             setBackgroundColor(Color.rgb(35, 45, 61))
         }
         row.addView(urlInput, LinearLayout.LayoutParams(0, 54, 1f))
