@@ -16,12 +16,16 @@ import android.widget.*
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.URL
 import java.text.Collator
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.concurrent.thread
 
@@ -45,6 +49,27 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var selected: Channel? = null
     private var desiredPlaying = false
+    private var activeUrl: String? = null
+    private var originalUrl: String? = null
+    private var formatHost = ""
+    private var tryingHls = false
+    private var formatStarted = false
+    private val hlsSupport = mutableMapOf<String, Boolean>()
+    private val formatCheck = Runnable {
+        if (desiredPlaying && tryingHls && !formatStarted) useOriginalFormat()
+    }
+    private var fallbackChannel: Channel? = null
+    private var usingFallback = false
+    private var hasPlayed = false
+    private var bufferingSince = 0L
+    private val rebuffers = mutableListOf<Long>()
+    private val fallbackCheck = Runnable {
+        val p = player
+        if (desiredPlaying && p != null && !usingFallback &&
+            (p.playbackState == Player.STATE_BUFFERING || p.playerError != null || rebuffers.size >= 2)) {
+            switchToFallback()
+        }
+    }
     private var unhealthySince = 0L
     private var lastPosition = -1L
     private var lastAdvance = 0L
@@ -82,7 +107,7 @@ class MainActivity : Activity() {
                     lastAdvance = now
                     try {
                         status?.text = "Reconectando: " + channel.name
-                        p.setMediaItem(MediaItem.fromUri(channel.url))
+                        p.setMediaItem(mediaItem(activeUrl ?: channel.url))
                         p.prepare()
                         p.play()
                     } catch (_: Exception) { }
@@ -173,6 +198,8 @@ class MainActivity : Activity() {
         desiredPlaying = false
         selected = null
         handler.removeCallbacks(monitor)
+        handler.removeCallbacks(fallbackCheck)
+        handler.removeCallbacks(formatCheck)
         handler.removeCallbacks(hideOverlay)
         fullOverlay = null
         playerView?.player = null
@@ -379,7 +406,8 @@ class MainActivity : Activity() {
         immersive()
         showChannelInfo()
     }
-    private fun fullCaption() = (selected?.name ?: "GoTV") + "   •   ↑ ↓ trocar canal"
+    private fun fullCaption() = (selected?.name ?: "GoTV") +
+        (if (usingFallback) "   •   SD automático" else "") + "   •   ↑ ↓ trocar canal"
     private fun showChannelInfo() {
         val overlay = fullOverlay ?: return
         val title = (overlay as? ViewGroup)?.getChildAt(0) as? TextView
@@ -404,11 +432,127 @@ class MainActivity : Activity() {
         }
         return super.dispatchKeyEvent(event)
     }
+    private fun mediaItem(url: String): MediaItem = MediaItem.Builder().setUri(url)
+        .setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(15000).build())
+        .build()
+
+    private fun prepareFormat(url: String): String {
+        handler.removeCallbacks(formatCheck)
+        originalUrl = url
+        formatStarted = false
+        formatHost = try { URL(url).host.lowercase(Locale.ROOT) } catch (_: Exception) { "" }
+        val extension = Regex("""\.ts(?=[?#]|$)""", RegexOption.IGNORE_CASE)
+        tryingHls = extension.containsMatchIn(url) && hlsSupport[formatHost] != false
+        return if (tryingHls) url.replaceFirst(extension, ".m3u8") else url
+    }
+    private fun useOriginalFormat() {
+        val p = player ?: return
+        val url = originalUrl ?: return
+        if (!desiredPlaying || !tryingHls || formatStarted) return
+        hlsSupport[formatHost] = false
+        tryingHls = false
+        activeUrl = url
+        bufferingSince = 0L
+        unhealthySince = 0L
+        lastPosition = -1L
+        lastAdvance = SystemClock.elapsedRealtime()
+        handler.removeCallbacks(fallbackCheck)
+        p.setMediaItem(mediaItem(url))
+        p.prepare()
+        p.play()
+    }
+
+    private fun quality(name: String): String {
+        val upper = name.uppercase(Locale.ROOT)
+        return when {
+            Regex("""\b(?:HD|FHD|UHD|4K|1080[PI]?|720[PI]?)\b""").containsMatchIn(upper) -> "HD"
+            Regex("""\b(?:SD|480[PI]?|576[PI]?|360[PI]?|240[PI]?)\b""").containsMatchIn(upper) -> "SD"
+            else -> ""
+        }
+    }
+    private fun channelKey(name: String): String {
+        val stripped = name
+            .replace(Regex("""\b(?:H\.?265|HEVC|X265|H\.?264|AVC|X264)\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\b(?:FULL[\s-]*HD|FHD|UHD|HD|SD|4K|(?:1080|720|576|480|360|240)[PI]?)\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\[\s*]|\(\s*\)|\{\s*}"""), "")
+            .trim().trim('|', ':', '-', '·', '–').replace(Regex("""\s+"""), " ")
+        return Normalizer.normalize(stripped, Normalizer.Form.NFD)
+            .replace(Regex("""\p{M}+"""), "").lowercase(Locale.ROOT)
+    }
+    private fun findFallback(channel: Channel): Channel? {
+        if (quality(channel.name) != "HD") return null
+        val key = channelKey(channel.name)
+        if (key.isBlank()) return null
+        return channels.firstOrNull { it.url != channel.url && quality(it.name) == "SD" && channelKey(it.name) == key }
+    }
+    private fun switchToFallback() {
+        val alternative = fallbackChannel ?: return
+        val p = player ?: return
+        if (!desiredPlaying || usingFallback) return
+        usingFallback = true
+        activeUrl = prepareFormat(alternative.url)
+        fallbackChannel = null
+        handler.removeCallbacks(fallbackCheck)
+        bufferingSince = 0L
+        hasPlayed = false
+        rebuffers.clear()
+        unhealthySince = 0L
+        lastPosition = -1L
+        lastAdvance = SystemClock.elapsedRealtime()
+        lastRecovery = 0L
+        p.setMediaItem(mediaItem(activeUrl ?: alternative.url))
+        p.prepare()
+        p.play()
+        status?.text = "SD automático para reduzir travamentos"
+        if (page == "full") showChannelInfo()
+    }
     private fun play(channel: Channel) {
         try {
             if (player == null) {
-                player = ExoPlayer.Builder(this).build().also { p ->
+                val loadControl = DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15000, 60000, 2500, 6000).build()
+                val sources = DefaultMediaSourceFactory(this)
+                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+                player = ExoPlayer.Builder(this).setLoadControl(loadControl)
+                    .setMediaSourceFactory(sources).build().also { p ->
                     p.addListener(object : Player.Listener {
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) {
+                                hasPlayed = true
+                                if (tryingHls) {
+                                    formatStarted = true
+                                    hlsSupport[formatHost] = true
+                                    handler.removeCallbacks(formatCheck)
+                                }
+                            }
+                        }
+                        override fun onPlaybackStateChanged(state: Int) {
+                            val now = SystemClock.elapsedRealtime()
+                            handler.removeCallbacks(fallbackCheck)
+                            if (state == Player.STATE_BUFFERING && desiredPlaying) {
+                                if (bufferingSince == 0L) bufferingSince = now
+                                if (tryingHls && !formatStarted) {
+                                    handler.removeCallbacks(formatCheck)
+                                    handler.postDelayed(formatCheck, 8000L)
+                                }
+                                handler.postDelayed(fallbackCheck, 12000L)
+                            } else if (state == Player.STATE_READY) {
+                                if (hasPlayed && bufferingSince != 0L && now - bufferingSince >= 1500L) {
+                                    rebuffers.removeAll { now - it > 120000L }
+                                    rebuffers.add(now)
+                                    if (rebuffers.size >= 2) handler.post(fallbackCheck)
+                                }
+                                bufferingSince = 0L
+                            }
+                        }
+                        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                            handler.removeCallbacks(fallbackCheck)
+                            handler.removeCallbacks(formatCheck)
+                            if (desiredPlaying) {
+                                if (tryingHls && !formatStarted) handler.postDelayed(formatCheck, 2500L)
+                                else handler.postDelayed(fallbackCheck, 3000L)
+                            }
+                        }
                         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                             if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && selected != null) {
                                 desiredPlaying = true
@@ -419,6 +563,8 @@ class MainActivity : Activity() {
                             if (!playWhenReady) {
                                 desiredPlaying = false
                                 handler.removeCallbacks(monitor)
+                                handler.removeCallbacks(fallbackCheck)
+                                handler.removeCallbacks(formatCheck)
                             } else {
                                 desiredPlaying = true
                                 handler.removeCallbacks(monitor)
@@ -430,12 +576,19 @@ class MainActivity : Activity() {
             }
             selected = channel
             desiredPlaying = true
+            activeUrl = prepareFormat(channel.url)
+            fallbackChannel = findFallback(channel)
+            usingFallback = false
+            hasPlayed = false
+            bufferingSince = 0L
+            rebuffers.clear()
+            handler.removeCallbacks(fallbackCheck)
             unhealthySince = 0L
             lastPosition = -1L
             lastAdvance = SystemClock.elapsedRealtime()
             lastRecovery = 0L
             playerView?.player = player
-            player?.setMediaItem(MediaItem.fromUri(channel.url))
+            player?.setMediaItem(mediaItem(activeUrl ?: channel.url))
             player?.prepare()
             player?.play()
             status?.text = "Reproduzindo: " + channel.name
