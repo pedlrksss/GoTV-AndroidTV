@@ -2,6 +2,10 @@ package br.com.gotv
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.graphics.Color
 import android.content.res.ColorStateList
 import android.text.InputType
@@ -10,6 +14,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
@@ -37,6 +42,61 @@ class MainActivity : Activity() {
     private var listView: ListView? = null
     private var status: TextView? = null
     private var request = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private var selected: Channel? = null
+    private var desiredPlaying = false
+    private var unhealthySince = 0L
+    private var lastPosition = -1L
+    private var lastAdvance = 0L
+    private var lastRecovery = 0L
+    private var fullOverlay: View? = null
+    private val hideOverlay = Runnable { fullOverlay?.visibility = View.GONE }
+    private val monitor = object : Runnable {
+        override fun run() {
+            val p = player ?: return
+            val channel = selected ?: return
+            if (!desiredPlaying || isFinishing || isDestroyed) return
+            val now = SystemClock.elapsedRealtime()
+            val stalled = when {
+                p.playerError != null -> true
+                p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED -> true
+                p.playbackState == Player.STATE_BUFFERING -> true
+                p.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE -> false
+                !p.isPlaying -> true
+                else -> {
+                    val position = p.currentPosition
+                    if (position != lastPosition) {
+                        lastPosition = position
+                        lastAdvance = now
+                    }
+                    now - lastAdvance > 30000
+                }
+            }
+            if (stalled) {
+                if (unhealthySince == 0L) unhealthySince = now
+                val delay = if (p.playbackState == Player.STATE_BUFFERING || p.isPlaying) 25000L else 8000L
+                if (now - unhealthySince >= delay && now - lastRecovery >= 30000L) {
+                    lastRecovery = now
+                    unhealthySince = 0L
+                    lastPosition = -1L
+                    lastAdvance = now
+                    try {
+                        status?.text = "Reconectando: " + channel.name
+                        p.setMediaItem(MediaItem.fromUri(channel.url))
+                        p.prepare()
+                        p.play()
+                    } catch (_: Exception) { }
+                }
+            } else {
+                unhealthySince = 0L
+                if (!p.isPlaying) {
+                    lastPosition = -1L
+                    lastAdvance = now
+                }
+            }
+            handler.postDelayed(this, 5000L)
+        }
+    }
     private val bg = Color.rgb(13, 19, 31)
     private val panel = Color.rgb(23, 33, 49)
     private val accent = Color.rgb(39, 194, 160)
@@ -110,6 +170,11 @@ class MainActivity : Activity() {
     private fun showPicker() {
         page = "picker"
         request++
+        desiredPlaying = false
+        selected = null
+        handler.removeCallbacks(monitor)
+        handler.removeCallbacks(hideOverlay)
+        fullOverlay = null
         playerView?.player = null
         playerView = null
         player?.release()
@@ -244,6 +309,8 @@ class MainActivity : Activity() {
     }
     private fun renderChannels(message: String) {
         page = "channels"
+        handler.removeCallbacks(hideOverlay)
+        fullOverlay = null
         playerView?.player = null
         val root = paddedColumn()
         val header = row()
@@ -296,23 +363,85 @@ class MainActivity : Activity() {
         playerView?.player = null
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         frame.addView(newPlayerView(), FrameLayout.LayoutParams(-1, -1))
-        val exit = button("Sair da tela cheia") {
+        val overlay = row().apply {
+            setBackgroundColor(Color.argb(190, 13, 19, 31))
+            setPadding(dp(12), 0, dp(8), 0)
+        }
+        overlay.addView(label(fullCaption(), 16f), LinearLayout.LayoutParams(0, dp(48), 1f))
+        val exit = button("Voltar à lista") {
             immersive()
             renderChannels(channels.size.toString() + " canais")
         }
-        frame.addView(exit, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END))
+        overlay.addView(exit)
+        fullOverlay = overlay
+        frame.addView(overlay, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         setContentView(frame)
         immersive()
-        exit.requestFocus()
+        showChannelInfo()
+    }
+    private fun fullCaption() = (selected?.name ?: "GoTV") + "   •   ↑ ↓ trocar canal"
+    private fun showChannelInfo() {
+        val overlay = fullOverlay ?: return
+        val title = (overlay as? ViewGroup)?.getChildAt(0) as? TextView
+        title?.text = fullCaption()
+        overlay.visibility = View.VISIBLE
+        handler.removeCallbacks(hideOverlay)
+        handler.postDelayed(hideOverlay, 4000L)
+    }
+    private fun changeChannel(direction: Int) {
+        val ordered = orderedChannels()
+        if (ordered.isEmpty()) return
+        val index = ordered.indexOf(selected)
+        val next = if (index < 0) 0 else (index + direction + ordered.size) % ordered.size
+        play(ordered[next])
+        showChannelInfo()
+    }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (page == "full" && (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+                changeChannel(if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
     private fun play(channel: Channel) {
         try {
-            if (player == null) player = ExoPlayer.Builder(this).build()
+            if (player == null) {
+                player = ExoPlayer.Builder(this).build().also { p ->
+                    p.addListener(object : Player.Listener {
+                        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && selected != null) {
+                                desiredPlaying = true
+                                handler.removeCallbacks(monitor)
+                                handler.postDelayed(monitor, 5000L)
+                                return
+                            }
+                            if (!playWhenReady) {
+                                desiredPlaying = false
+                                handler.removeCallbacks(monitor)
+                            } else {
+                                desiredPlaying = true
+                                handler.removeCallbacks(monitor)
+                                handler.postDelayed(monitor, 5000L)
+                            }
+                        }
+                    })
+                }
+            }
+            selected = channel
+            desiredPlaying = true
+            unhealthySince = 0L
+            lastPosition = -1L
+            lastAdvance = SystemClock.elapsedRealtime()
+            lastRecovery = 0L
             playerView?.player = player
             player?.setMediaItem(MediaItem.fromUri(channel.url))
             player?.prepare()
             player?.play()
             status?.text = "Reproduzindo: " + channel.name
+            handler.removeCallbacks(monitor)
+            handler.postDelayed(monitor, 5000L)
+            if (page == "channels") showFull()
         } catch (_: Exception) { status?.text = "Não foi possível iniciar o canal." }
     }
     @Deprecated("Android back navigation")
@@ -325,6 +454,8 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         request++
+        desiredPlaying = false
+        handler.removeCallbacksAndMessages(null)
         playerView?.player = null
         player?.release()
         player = null
