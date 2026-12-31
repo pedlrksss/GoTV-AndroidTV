@@ -528,8 +528,8 @@ class MainActivity : Activity() {
                         }
                         override fun onPlaybackStateChanged(state: Int) {
                             val now = SystemClock.elapsedRealtime()
-                            handler.removeCallbacks(fallbackCheck)
                             if (state == Player.STATE_BUFFERING && desiredPlaying) {
+                                handler.removeCallbacks(fallbackCheck)
                                 if (bufferingSince == 0L) bufferingSince = now
                                 if (tryingHls && !formatStarted) {
                                     handler.removeCallbacks(formatCheck)
@@ -537,6 +537,7 @@ class MainActivity : Activity() {
                                 }
                                 handler.postDelayed(fallbackCheck, 12000L)
                             } else if (state == Player.STATE_READY) {
+                                handler.removeCallbacks(fallbackCheck)
                                 if (hasPlayed && bufferingSince != 0L && now - bufferingSince >= 1500L) {
                                     rebuffers.removeAll { now - it > 120000L }
                                     rebuffers.add(now)
